@@ -14,7 +14,6 @@ const {
   useMultiFileAuthState,
   DisconnectReason,
   fetchLatestBaileysVersion,
-  downloadMediaMessage,
 } = require("@whiskeysockets/baileys");
 const express = require("express");
 const axios   = require("axios");
@@ -102,22 +101,9 @@ const JANELA_GRACA_MS = 25000; // 25s — tempo pra reconexão automática se re
 const COOLDOWN_ALERTA_QR_MS = 10 * 60 * 1000; // 10 min — evita repetir alerta de QR a cada refresh/reconexão
 
 // ── Extrai texto de qualquer tipo de mensagem Baileys ────────────────────
-// Mensagens de grupos com "mensagens temporárias" ou "visualização única"
-// vêm embrulhadas; desembrulha antes de ler texto/áudio (30/11/2026).
-function conteudoMensagem(msg) {
-  let m = msg?.message || null;
-  for (let i = 0; i < 3 && m; i++) {
-    const dentro = m.ephemeralMessage?.message || m.viewOnceMessage?.message ||
-      m.viewOnceMessageV2?.message || m.documentWithCaptionMessage?.message;
-    if (!dentro) break;
-    m = dentro;
-  }
-  return m;
-}
-
 function extrairTexto(msg) {
-  const m = conteudoMensagem(msg);
-  if (!m) return "";
+  if (!msg?.message) return "";
+  const m = msg.message;
   return (
     m.conversation ||
     m.extendedTextMessage?.text ||
@@ -144,85 +130,17 @@ function ehMensagemRelevante(texto) {
 //    falha. Fire-and-forget (não trava o fluxo principal se falhar; só
 //    loga o erro), pois isso é arquivamento, não algo crítico como
 //    registrar uma falha nova. ─────────────────────────────────────────
-async function capturarMensagemParaResumo(grupoId, nomeGrupo, remetente, texto, extra = {}) {
+async function capturarMensagemParaResumo(grupoId, nomeGrupo, remetente, texto) {
   if (!SERVIDOR_URL || !texto) return;
   const headers = { "Content-Type": "application/json" };
   if (WEBHOOK_SECRET) headers["X-Webhook-Secret"] = WEBHOOK_SECRET;
   try {
     await axios.post(`${SERVIDOR_URL}/capturar-mensagem-grupo`, {
-      grupoId, nomeGrupo, remetente, texto, ...extra,
+      grupoId, nomeGrupo, remetente, texto,
     }, { headers, timeout: 10000 });
   } catch (err) {
     console.error(`⚠️ [Captura resumo] Falha ao arquivar mensagem de ${nomeGrupo}: ${err.message}`);
   }
-}
-
-// ── Lista de grupos a arquivar vem do VM1 (/grupos-captura), fonte única
-//    junto com o mapeamento do Omni. A lista fixa GRUPOS_RESUMO_DIARIO
-//    acima só é usada se o VM1 não responder (30/11/2026). ─────────────
-let gruposCaptura = { ...GRUPOS_RESUMO_DIARIO };
-async function atualizarGruposCaptura() {
-  if (!SERVIDOR_URL) return;
-  const headers = {};
-  if (WEBHOOK_SECRET) headers["X-Webhook-Secret"] = WEBHOOK_SECRET;
-  try {
-    const r = await axios.get(`${SERVIDOR_URL}/grupos-captura`, { headers, timeout: 15000 });
-    if (r.data?.ok && r.data.grupos && Object.keys(r.data.grupos).length) {
-      gruposCaptura = r.data.grupos;
-      console.log(`🗂️  [Captura] ${Object.keys(gruposCaptura).length} grupos na lista de arquivamento`);
-    }
-  } catch (err) {
-    console.error(`⚠️ [Captura] Não consegui atualizar a lista de grupos (mantendo a atual): ${err.message}`);
-  }
-}
-atualizarGruposCaptura();
-setInterval(atualizarGruposCaptura, 10 * 60 * 1000);
-
-// ── Áudio: baixa e manda o arquivo pro VM1 (transcrição sob demanda lá) ──
-async function capturarAudio(msg, grupoId, nomeGrupo, remetente, extra) {
-  if (!SERVIDOR_URL) return;
-  const m = conteudoMensagem(msg);
-  const audio = m?.audioMessage;
-  if (!audio) return;
-  try {
-    const buffer = await downloadMediaMessage(
-      { ...msg, message: m }, "buffer", {},
-      { logger: pino({ level: "silent" }), reuploadRequest: sock?.updateMediaMessage }
-    );
-    const headers = { "Content-Type": "application/json" };
-    if (WEBHOOK_SECRET) headers["X-Webhook-Secret"] = WEBHOOK_SECRET;
-    await axios.post(`${SERVIDOR_URL}/capturar-audio-grupo`, {
-      grupoId, nomeGrupo, remetente, ...extra,
-      segundos: Number(audio.seconds || 0),
-      mimetype: audio.mimetype || "audio/ogg",
-      base64: buffer.toString("base64"),
-    }, { headers, timeout: 60000, maxBodyLength: 30 * 1024 * 1024 });
-  } catch (err) {
-    console.error(`⚠️ [Captura áudio] Falha em ${nomeGrupo}: ${err.message}`);
-  }
-}
-
-// Arquiva qualquer mensagem (texto, legenda ou áudio) de grupo da lista,
-// inclusive as enviadas pelo próprio número da ponte (o do Fred).
-function arquivarMensagem(msg) {
-  const grupoId = msg?.key?.remoteJid || "";
-  if (!grupoId.endsWith("@g.us")) return;
-  const nomeGrupo = gruposCaptura[grupoId.replace("@g.us", "")];
-  if (!nomeGrupo) return;
-  const fromMe = !!msg.key.fromMe;
-  const remetente = fromMe
-    ? (msg.pushName || sock?.user?.name || "Fred Alexandrino")
-    : (msg.pushName || msg.key.participant || "desconhecido");
-  const tsBruto = msg.messageTimestamp || 0;
-  const ts = (tsBruto && typeof tsBruto.toNumber === "function") ? tsBruto.toNumber() : Number(tsBruto);
-  const extra = { msgId: msg.key.id || "", fromMe, ts };
-  const m = conteudoMensagem(msg);
-  if (m?.audioMessage) {
-    capturarAudio(msg, grupoId, nomeGrupo, remetente, extra);
-    return;
-  }
-  const texto = extrairTexto(msg);
-  if (texto) capturarMensagemParaResumo(grupoId, nomeGrupo, remetente, texto, extra);
 }
 
 // ── Encaminha mensagem para o app.py (webhook), com retry + alerta ──────
@@ -516,15 +434,6 @@ async function conectar() {
   //  Processa mensagens assim que chegam nos grupos configurados.
   // ══════════════════════════════════════════════════════════════════════
   sock.ev.on("messages.upsert", async ({ messages, type }) => {
-    // Arquivamento (busca/resumo): roda pra "notify" e "append" — mensagens
-    // que o Fred manda do celular podem chegar como "append". O VM1 ignora
-    // duplicadas pelo id da mensagem. A detecção de falha abaixo continua
-    // só com "notify" e sem as mensagens do próprio número.
-    for (const msg of messages) {
-      try { arquivarMensagem(msg); } catch (err) {
-        console.error("❌ [Captura] Erro ao arquivar mensagem:", err.message);
-      }
-    }
     if (type !== "notify") return;
 
     for (const msg of messages) {
@@ -534,7 +443,17 @@ async function conectar() {
         const grupoId = msg.key.remoteJid;
         if (!grupoId.endsWith("@g.us")) continue;
 
+        const grupoIdNumerico = grupoId.replace("@g.us", "");
         const textoBruto = extrairTexto(msg);
+
+        // Captura pro resumo diário/semanal — roda pra QUALQUER mensagem
+        // dos grupos mapeados, independente de ser relevante pra
+        // detecção de falha ou não, e independente do filtro GRUPOS_IDS
+        // abaixo (que é só pro fluxo de falha/ronda).
+        if (textoBruto && GRUPOS_RESUMO_DIARIO[grupoIdNumerico]) {
+          const remetente = msg.pushName || msg.key.participant || "desconhecido";
+          capturarMensagemParaResumo(grupoId, GRUPOS_RESUMO_DIARIO[grupoIdNumerico], remetente, textoBruto);
+        }
 
         // Filtra grupos se configurado
         if (GRUPOS_IDS.length > 0) {
