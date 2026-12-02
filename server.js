@@ -598,6 +598,26 @@ async function conectar() {
   //  Processa mensagens assim que chegam nos grupos configurados.
   // ══════════════════════════════════════════════════════════════════════
   resumoExport.ligarContatos(sock); // nomes dos contatos p/ identificar membros de grupos
+  // Histórico ao vincular (02/12/2026): ao escanear o QR, o celular envia o histórico recente
+  // (messaging-history.set). Arquiva no Omni as mensagens de texto dos grupos da captura dos
+  // últimos 7 dias, em fila (uma por vez) para não sobrecarregar o VM1; o VM1 descarta repetidas.
+  sock.ev.on("messaging-history.set", ({ messages }) => {
+    try {
+      const corte = Math.floor(Date.now() / 1000) - 7 * 86400;
+      let n = 0;
+      for (const msg of messages || []) {
+        const jid = msg?.key?.remoteJid || "";
+        if (!jid.endsWith("@g.us") || !gruposCaptura[jid.replace("@g.us", "")]) continue;
+        const tb = msg.messageTimestamp || 0;
+        const ts = (tb && typeof tb.toNumber === "function") ? tb.toNumber() : Number(tb);
+        if (!ts || ts < corte) continue;
+        filaHistorico.push(msg); n++;
+      }
+      DIAG.historico = (DIAG.historico || 0) + n;
+      if (n) console.log(`📚 [Histórico] ${n} mensagens de grupos da captura na fila`);
+      processarFilaHistorico();
+    } catch (err) { console.error("❌ [Histórico]", err.message); }
+  });
   sock.ev.on("messages.upsert", async ({ messages, type }) => {
     ultimoUpsertEm = Date.now(); // vigia de socket mudo (02/12/2026)
     try {  // diagnóstico (02/12/2026): só contagens, sem conteúdo
@@ -1001,6 +1021,29 @@ setInterval(() => {
 // em hora, 40 min sem nenhum evento das 06h às 22h (Brasília) não é normal:
 // força uma reconexão do zero. Fora desse horário o silêncio é esperado.
 let ultimoUpsertEm = Date.now();
+const filaHistorico = [];
+let filaHistoricoRodando = false;
+async function processarFilaHistorico() {
+  if (filaHistoricoRodando) return;
+  filaHistoricoRodando = true;
+  try {
+    while (filaHistorico.length) {
+      const msg = filaHistorico.shift();
+      try {
+        const grupoId = msg.key.remoteJid;
+        const nomeGrupo = gruposCaptura[grupoId.replace("@g.us", "")];
+        const texto = extrairTexto(msg);
+        if (!nomeGrupo || !texto) continue;
+        const tb = msg.messageTimestamp || 0;
+        const ts = (tb && typeof tb.toNumber === "function") ? tb.toNumber() : Number(tb);
+        const fromMe = !!msg.key.fromMe;
+        const remetente = fromMe ? (msg.pushName || sock?.user?.name || "Fred Alexandrino") : (msg.pushName || msg.key.participant || "desconhecido");
+        await capturarMensagemParaResumo(grupoId, nomeGrupo, remetente, texto, { msgId: msg.key.id || "", fromMe, ts });
+        DIAG.historicoEnviadas = (DIAG.historicoEnviadas || 0) + 1;
+      } catch (_) {}
+    }
+  } finally { filaHistoricoRodando = false; }
+}
 const DIAG = { desde: new Date().toISOString(), eventos: 0, porTipo: {}, msgs: 0, grupo: 0, grupoCaptura: 0, stub: 0, stubTipos: {}, semConteudo: 0, addressing: {}, ultimo: null };
 const MUDO_LIMIAR_MS = 40 * 60 * 1000;
 setInterval(() => {
