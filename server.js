@@ -600,6 +600,18 @@ async function conectar() {
   resumoExport.ligarContatos(sock); // nomes dos contatos p/ identificar membros de grupos
   sock.ev.on("messages.upsert", async ({ messages, type }) => {
     ultimoUpsertEm = Date.now(); // vigia de socket mudo (02/12/2026)
+    try {  // diagnóstico (02/12/2026): só contagens, sem conteúdo
+      DIAG.eventos++; DIAG.porTipo[type] = (DIAG.porTipo[type] || 0) + 1;
+      for (const m of messages) {
+        DIAG.msgs++;
+        const jid = m?.key?.remoteJid || "";
+        if (jid.endsWith("@g.us")) { DIAG.grupo++; if (gruposCaptura[jid.replace("@g.us", "")]) DIAG.grupoCaptura++; }
+        if (m?.messageStubType) { DIAG.stub++; DIAG.stubTipos[m.messageStubType] = (DIAG.stubTipos[m.messageStubType] || 0) + 1; }
+        if (!m?.message) DIAG.semConteudo++;
+        if (m?.key?.addressingMode) DIAG.addressing[m.key.addressingMode] = (DIAG.addressing[m.key.addressingMode] || 0) + 1;
+        DIAG.ultimo = new Date().toISOString();
+      }
+    } catch (_) {}
     // Arquivo no Omni: "notify" e "append" (mensagens que o Fred manda do celular
     // podem chegar como "append"); o VM1 ignora duplicadas pelo id da mensagem.
     for (const msg of messages) {
@@ -989,6 +1001,7 @@ setInterval(() => {
 // em hora, 40 min sem nenhum evento das 06h às 22h (Brasília) não é normal:
 // força uma reconexão do zero. Fora desse horário o silêncio é esperado.
 let ultimoUpsertEm = Date.now();
+const DIAG = { desde: new Date().toISOString(), eventos: 0, porTipo: {}, msgs: 0, grupo: 0, grupoCaptura: 0, stub: 0, stubTipos: {}, semConteudo: 0, addressing: {}, ultimo: null };
 const MUDO_LIMIAR_MS = 40 * 60 * 1000;
 setInterval(() => {
   const horaBR = (new Date().getUTCHours() + 21) % 24;
@@ -1001,7 +1014,9 @@ setInterval(() => {
 }, 5 * 60 * 1000);
 
 app.get("/vigia", (req, res) => {
-  res.json({ status: statusConexao, ultimo_evento_min: Math.round((Date.now() - ultimoUpsertEm) / 60000) });
+  let versao = null; try { versao = require("@whiskeysockets/baileys/package.json").version; } catch (_) {}
+  res.json({ status: statusConexao, ultimo_evento_min: Math.round((Date.now() - ultimoUpsertEm) / 60000),
+             baileys: versao, grupos_captura: Object.keys(gruposCaptura).length, diag: DIAG });
 });
 
 // ── Inicia ─────────────────────────────────────────────────────────────────
