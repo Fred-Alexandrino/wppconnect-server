@@ -584,6 +584,9 @@ async function conectar() {
         setTimeout(conectar, 5000);
       } else {
         fs.rmSync(AUTH_FOLDER, { recursive: true, force: true });
+        // 02/12/2026: sessão deslogada pelo celular → não restaurar o backup
+        // antigo (também deslogado); gera QR novo.
+        try { fs.writeFileSync(path.join(__dirname, "SEM_RESTORE_AUTH"), "logout " + new Date().toISOString()); } catch (_) {}
         setTimeout(conectar, 3000);
       }
     }
