@@ -596,6 +596,7 @@ async function conectar() {
   // ══════════════════════════════════════════════════════════════════════
   resumoExport.ligarContatos(sock); // nomes dos contatos p/ identificar membros de grupos
   sock.ev.on("messages.upsert", async ({ messages, type }) => {
+    ultimoUpsertEm = Date.now(); // vigia de socket mudo (02/12/2026)
     // Arquivo no Omni: "notify" e "append" (mensagens que o Fred manda do celular
     // podem chegar como "append"); o VM1 ignora duplicadas pelo id da mensagem.
     for (const msg of messages) {
@@ -869,7 +870,16 @@ app.get("/grupos", async (req, res) => {
   }
   try {
     const grupos = await sock.groupFetchAllParticipating();
-    const lista  = Object.entries(grupos).map(([id, g]) => ({ id, nome: g.subject }));
+    // Metadados de comunidade (02/12/2026): permite ao Omni separar grupos
+    // de cliente, comunidades das equipes e seus subgrupos.
+    const lista  = Object.entries(grupos).map(([id, g]) => ({
+      id, nome: g.subject,
+      comunidade: !!g.isCommunity,
+      aviso_comunidade: !!g.isCommunityAnnounce,
+      comunidade_pai: g.linkedParent || null,
+      membros: Array.isArray(g.participants) ? g.participants.length : (g.size || null),
+      criado_em: g.creation || null,
+    }));
     res.json({ total: lista.length, grupos: lista });
   } catch (err) {
     res.json({ erro: err.message });
@@ -968,6 +978,28 @@ setInterval(() => {
     conectar().catch(err => console.error("❌ [Vigia] Erro ao forçar reconexão:", err));
   }
 }, 60 * 1000); // checa a cada 1min
+
+// ── Vigia de socket mudo (02/12/2026) ──────────────────────────────────────
+// Em 30/11/2026 ~21h a ponte ficou "conectado" mas parou de receber qualquer
+// mensagem (zero messages.upsert por mais de 36 h), e o vigia acima não
+// percebe porque o status nunca caiu. Com ~175 grupos e bots postando de hora
+// em hora, 40 min sem nenhum evento das 06h às 22h (Brasília) não é normal:
+// força uma reconexão do zero. Fora desse horário o silêncio é esperado.
+let ultimoUpsertEm = Date.now();
+const MUDO_LIMIAR_MS = 40 * 60 * 1000;
+setInterval(() => {
+  const horaBR = (new Date().getUTCHours() + 21) % 24;
+  if (horaBR < 6 || horaBR >= 22) return;
+  if (statusConexao === "conectado" && (Date.now() - ultimoUpsertEm) > MUDO_LIMIAR_MS) {
+    console.log(`🔧 [Vigia mudo] ${Math.round((Date.now() - ultimoUpsertEm) / 60000)}min sem mensagens com status "conectado" — forçando reconexão.`);
+    ultimoUpsertEm = Date.now();
+    conectar().catch(err => console.error("❌ [Vigia mudo] Erro ao reconectar:", err));
+  }
+}, 5 * 60 * 1000);
+
+app.get("/vigia", (req, res) => {
+  res.json({ status: statusConexao, ultimo_evento_min: Math.round((Date.now() - ultimoUpsertEm) / 60000) });
+});
 
 // ── Inicia ─────────────────────────────────────────────────────────────────
 app.listen(PORT, () => {
